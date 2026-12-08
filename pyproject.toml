@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "browser-agent-kit"
+version = "0.1.0"
+description = "Give a local agent the ability to use a browser efficiently and fast, with a persistent Chrome profile."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Madhav Madupu", email = "madhav.madupu@gmail.com" }]
+requires-python = ">=3.10"
+dependencies = ["playwright>=1.40"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "ruff>=0.3"]
+
+[project.scripts]
+browser-agent-kit = "browser_agent_kit.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100

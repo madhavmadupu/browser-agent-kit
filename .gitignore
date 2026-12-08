@@ -1,0 +1,26 @@
+# Browser profile, cookies, and session state. Never commit these.
+.browser-agent-kit/
+profile/
+shots/
+*.png
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# Secrets and tokens. Never commit these.
+.env
+*.key
+*.pem
+tokens/
+credentials.json
+
+# OS and editor
+.DS_Store
+.vscode/
+.idea/

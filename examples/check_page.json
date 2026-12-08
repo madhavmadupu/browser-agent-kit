@@ -1,0 +1,1 @@
+{"name":"check-page","start_url":"https://example.com","steps":[{"action":"navigate","url":"https://example.com"},{"action":"read"},{"action":"get_links"},{"action":"screenshot","path":"shots/example.png"}]}

@@ -1,0 +1,1 @@
+{"name":"read-dashboard","start_url":"https://example.com/dashboard","steps":[{"action":"navigate","url":"https://example.com/dashboard"},{"action":"signin_wait","timeout_seconds":120},{"action":"read"},{"action":"get_links"},{"action":"screenshot","path":"shots/dashboard.png"}]}

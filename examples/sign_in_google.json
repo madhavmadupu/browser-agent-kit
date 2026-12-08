@@ -1,0 +1,1 @@
+{"name":"sign-in-google","start_url":"https://accounts.google.com","steps":[{"action":"navigate","url":"https://accounts.google.com"},{"action":"signin_wait","timeout_seconds":180},{"action":"read"}]}
