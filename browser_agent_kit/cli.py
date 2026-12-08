@@ -14,7 +14,7 @@ import json
 import sys
 from pathlib import Path
 
-from .agent import BrowserAgent
+from .agent import BrowserAgent, ProfileBusyError
 from .tasks import load_task, task_summary
 
 
@@ -26,6 +26,14 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--profile", default=None, help="Profile directory to reuse")
     parser.add_argument("--headless", action="store_true", help="Run without a visible window")
     parser.add_argument("--timeout", type=int, default=30, help="Timeout in seconds")
+    parser.add_argument("--attach", metavar="CDP_URL", default=None,
+                        help="Attach to a running Chrome, e.g. http://127.0.0.1:9222 (shares its logins)")
+    parser.add_argument("--channel", default="chrome",
+                        help="Browser channel: chrome (real Chrome, default) or chromium")
+    parser.add_argument("--allow-evaluate", action="store_true",
+                        help="Allow the evaluate action (arbitrary JS) in task files")
+    parser.add_argument("--allow-any-scheme", action="store_true",
+                        help="Allow non-http(s) URLs such as file://")
     sub = parser.add_subparsers(dest="command", required=True)
 
     check = sub.add_parser("check", help="Open a URL and print its title and text")
@@ -33,10 +41,13 @@ def _build_parser() -> argparse.ArgumentParser:
 
     run = sub.add_parser("run", help="Run a JSON task file")
     run.add_argument("task_file")
+    run.add_argument("--out", default=None, help="Write the full JSON report to this file")
 
     signin = sub.add_parser("signin", help="Open a sign-in page and wait for manual sign-in")
     signin.add_argument("url")
     signin.add_argument("--timeout-seconds", type=int, default=120)
+    signin.add_argument("--cookie", default=None, help="Cookie name that proves sign-in (e.g. SID)")
+    signin.add_argument("--selector", default=None, help="Logged-in-only element that proves sign-in")
     return parser
 
 
@@ -46,6 +57,10 @@ def main(argv: list[str] | None = None) -> int:
         profile_dir=args.profile,
         headless=args.headless,
         timeout_ms=args.timeout * 1000,
+        attach=args.attach,
+        channel=None if args.channel == "chromium" else args.channel,
+        allow_evaluate=args.allow_evaluate,
+        allow_any_scheme=args.allow_any_scheme,
     )
     try:
         with agent:
@@ -56,13 +71,20 @@ def main(argv: list[str] | None = None) -> int:
             elif args.command == "run":
                 task = load_task(args.task_file)
                 print(task_summary(task))
-                agent.run_task(task)
+                report = agent.run_task(task, out=args.out)
+                if not report["ok"]:
+                    print(f"Task failed at step {report['failed_step']}: {report['error']}",
+                          file=sys.stderr)
+                    return 3
             elif args.command == "signin":
                 agent.navigate(args.url)
-                result = agent.wait_for_signin(args.timeout_seconds)
+                result = agent.wait_for_signin(args.timeout_seconds, cookie=args.cookie, selector=args.selector)
                 print(json.dumps(result, indent=2))
                 print("Signed in. The session is saved in your profile.")
-    except RuntimeError as exc:
+    except ProfileBusyError as exc:
+        print(f"Busy: {exc}", file=sys.stderr)
+        return 4
+    except (RuntimeError, ValueError, PermissionError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     except TimeoutError as exc:

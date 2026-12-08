@@ -17,12 +17,24 @@ Security rules, enforced by design:
 
 from __future__ import annotations
 
+import fcntl
 import json
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 DEFAULT_PROFILE_DIR = Path.home() / ".browser-agent-kit" / "profile"
 DEFAULT_SHOTS_DIR = Path("shots")
+ALLOWED_SCHEMES = {"http", "https"}
+# URL fragments that mean "still on a sign-in, challenge or verification page".
+CHALLENGE_MARKERS = (
+    "signin", "sign-in", "login", "log-in", "logon", "auth", "challenge",
+    "captcha", "verify", "2fa", "mfa", "checkpoint", "recaptcha", "consent",
+)
+
+
+class ProfileBusyError(RuntimeError):
+    """Another process is already using this profile."""
 
 
 class BrowserAgent:
@@ -40,15 +52,25 @@ class BrowserAgent:
         headless: bool = False,
         timeout_ms: int = 30_000,
         shots_dir: str | Path | None = None,
+        attach: str | None = None,
+        channel: str | None = "chrome",
+        allow_evaluate: bool = False,
+        allow_any_scheme: bool = False,
     ) -> None:
         self.profile_dir = Path(profile_dir) if profile_dir else DEFAULT_PROFILE_DIR
         self.headless = headless
         self.timeout_ms = timeout_ms
         self.shots_dir = Path(shots_dir) if shots_dir else DEFAULT_SHOTS_DIR
         self.shots_dir.mkdir(parents=True, exist_ok=True)
+        self.attach = attach
+        self.channel = channel
+        self.allow_evaluate = allow_evaluate
+        self.allow_any_scheme = allow_any_scheme
         self._playwright = None
+        self._browser = None
         self._context = None
         self._page = None
+        self._lock_file = None
 
     # -- lifecycle -----------------------------------------------------
 
@@ -62,26 +84,96 @@ class BrowserAgent:
                 "pip install -r requirements.txt && "
                 "python -m playwright install chromium"
             ) from exc
-        self._playwright = sync_playwright().start()
+        if self.attach:
+            self._playwright = sync_playwright().start()
+            try:
+                self._browser = self._playwright.chromium.connect_over_cdp(self.attach)
+            except Exception as exc:
+                self._playwright.stop()
+                self._playwright = None
+                raise RuntimeError(
+                    f"Could not attach to {self.attach}. Is Chrome running "
+                    f"with --remote-debugging-port? ({exc})"
+                ) from exc
+            self._context = (
+                self._browser.contexts[0] if self._browser.contexts else self._browser.new_context()
+            )
+            self._context.set_default_timeout(self.timeout_ms)
+            # Own tab, so the user's open tabs are never touched.
+            self._page = self._context.new_page()
+            return
+
         self.profile_dir.mkdir(parents=True, exist_ok=True)
-        self._context = self._playwright.chromium.launch_persistent_context(
-            str(self.profile_dir),
+        self._acquire_lock()
+        self._playwright = sync_playwright().start()
+        kwargs = dict(
             headless=self.headless,
             timeout=self.timeout_ms,
             args=["--no-first-run", "--disable-dev-shm-usage"],
         )
+        try:
+            try:
+                self._context = self._playwright.chromium.launch_persistent_context(
+                    str(self.profile_dir), channel=self.channel, **kwargs
+                )
+            except Exception as exc:
+                if self.channel and "Executable doesn't exist" in str(exc):
+                    # Real Chrome not installed, fall back to bundled Chromium.
+                    self._context = self._playwright.chromium.launch_persistent_context(
+                        str(self.profile_dir), **kwargs
+                    )
+                else:
+                    raise
+        except Exception:
+            self._playwright.stop()
+            self._playwright = None
+            self._release_lock()
+            raise
         self._context.set_default_timeout(self.timeout_ms)
         self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
 
+    def _acquire_lock(self) -> None:
+        """Take an exclusive lock on the profile, or fail with a clear message."""
+        lock_path = self.profile_dir.parent / (self.profile_dir.name + ".lock")
+        self._lock_file = open(lock_path, "w")
+        try:
+            fcntl.flock(self._lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            self._lock_file.close()
+            self._lock_file = None
+            raise ProfileBusyError(
+                f"Profile {self.profile_dir} is in use by another run. "
+                "Wait for it to finish, use --profile for a separate one, "
+                "or use --attach to share a running Chrome."
+            ) from exc
+
+    def _release_lock(self) -> None:
+        if self._lock_file is not None:
+            try:
+                fcntl.flock(self._lock_file, fcntl.LOCK_UN)
+            finally:
+                self._lock_file.close()
+                self._lock_file = None
+
     def stop(self) -> None:
         """Close the browser cleanly, keeping the profile on disk."""
-        if self._context is not None:
+        if self.attach:
+            # Only close our own tab. The shared Chrome keeps running.
+            if self._page is not None:
+                try:
+                    self._page.close()
+                except Exception:
+                    pass
+            self._context = None
+            self._browser = None
+        elif self._context is not None:
             self._context.close()
             self._context = None
         if self._playwright is not None:
             self._playwright.stop()
             self._playwright = None
         self._page = None
+        self._release_lock()
 
     def __enter__(self) -> "BrowserAgent":
         self.start()
@@ -101,6 +193,12 @@ class BrowserAgent:
 
     def navigate(self, url: str) -> dict:
         """Go to a URL and wait for the page to settle."""
+        scheme = urlparse(url).scheme.lower()
+        if scheme not in ALLOWED_SCHEMES and not self.allow_any_scheme:
+            raise ValueError(
+                f"Refusing to open {scheme or 'scheme-less'!r} URL. "
+                "Only http and https are allowed (use --allow-any-scheme to override)."
+            )
         page = self._require_page()
         page.goto(url, wait_until="domcontentloaded")
         page.wait_for_timeout(500)
@@ -179,25 +277,58 @@ class BrowserAgent:
 
     def evaluate(self, script: str) -> dict:
         """Run a read-only JavaScript expression and return its result."""
+        if not self.allow_evaluate:
+            raise PermissionError(
+                "The evaluate action is disabled. Re-run with --allow-evaluate "
+                "only for task files you wrote or reviewed."
+            )
         page = self._require_page()
         return {"result": page.evaluate(script)}
 
-    def wait_for_signin(self, timeout_seconds: int = 120) -> dict:
+    @staticmethod
+    def _looks_like_signin(url: str) -> bool:
+        parsed = urlparse(url)
+        haystack = (parsed.netloc.split(":")[0].split(".")[0] + parsed.path).lower()
+        return parsed.scheme not in ALLOWED_SCHEMES or any(m in haystack for m in CHALLENGE_MARKERS)
+
+    def wait_for_signin(
+        self,
+        timeout_seconds: int = 120,
+        cookie: str | None = None,
+        selector: str | None = None,
+    ) -> dict:
         """Wait for the user to sign in by hand in the browser window.
 
-        This is the only sign-in path in this kit. The agent prints a
-        message, waits, and checks every few seconds whether the page
-        URL has changed away from a sign-in page. It never asks for,
-        reads, or stores a password, code, or token.
+        Success is decided, strongest first, by:
+        1. `cookie`: a named cookie exists (for example SID for Google),
+        2. `selector`: a logged-in-only element is visible,
+        3. fallback heuristic: the URL has left every sign-in and
+           challenge marker and stayed there for two checks in a row.
+        The result says which check passed. Heuristic results are marked
+        "confidence": "low". It never asks for, reads, or stores a
+        password, code, or token (only cookie names are looked at).
         """
         page = self._require_page()
         deadline = time.time() + timeout_seconds
         print("Sign in by hand in the browser window, then come back here.")
         print("This agent will not ask for your password or code.")
+        stable = 0
         while time.time() < deadline:
             url = page.url
-            if "signin" not in url and "login" not in url and "auth" not in url:
-                return {"signed_in_url": url}
+            if cookie:
+                names = {c["name"] for c in self._context.cookies()}
+                if cookie in names:
+                    return {"signed_in_url": url, "check": f"cookie:{cookie}", "confidence": "high"}
+            elif selector:
+                try:
+                    if page.locator(selector).first.is_visible():
+                        return {"signed_in_url": url, "check": f"selector:{selector}", "confidence": "high"}
+                except Exception:
+                    pass
+            else:
+                stable = 0 if self._looks_like_signin(url) else stable + 1
+                if stable >= 2:
+                    return {"signed_in_url": url, "check": "url-heuristic", "confidence": "low"}
             time.sleep(3)
         raise TimeoutError(
             f"No sign-in detected within {timeout_seconds} seconds. "
@@ -226,7 +357,11 @@ class BrowserAgent:
         if action == "scroll":
             return self.scroll(int(step.get("y", 800)))
         if action == "signin_wait":
-            return self.wait_for_signin(int(step.get("timeout_seconds", 120)))
+            return self.wait_for_signin(
+                int(step.get("timeout_seconds", 120)),
+                cookie=step.get("cookie"),
+                selector=step.get("selector"),
+            )
         if action == "get_text":
             return self.get_text(step["selector"])
         if action == "get_links":
@@ -235,17 +370,45 @@ class BrowserAgent:
             return self.evaluate(step["script"])
         raise ValueError(f"Unsupported action: {action!r}")
 
-    def run_task(self, task: dict) -> list[dict]:
-        """Run every step in a task, in order, return all results."""
+    def run_task(self, task: dict, out: str | Path | None = None) -> dict:
+        """Run every step in order. Stops at the first failure.
+
+        Returns {"ok", "results", "failed_step", "error"}. Results of the
+        steps that did run are always kept. On failure a screenshot is
+        saved. With `out`, the full untruncated report is written as JSON.
+        """
         from .tasks import validate_task
 
         validate_task(task)
-        if task.get("start_url"):
-            self.navigate(task["start_url"])
         results: list[dict] = []
-        for index, step in enumerate(task["steps"]):
-            result = self.run_step(step)
-            result = {"step": index, "action": step["action"], **result}
-            results.append(result)
-            print(json.dumps(result, default=str)[:500])
-        return results
+        report: dict = {"name": task.get("name"), "ok": True, "results": results,
+                        "failed_step": None, "error": None}
+        try:
+            if task.get("start_url"):
+                self.navigate(task["start_url"])
+            for index, step in enumerate(task["steps"]):
+                try:
+                    result = self.run_step(step)
+                except Exception as exc:  # report and stop, keep earlier results
+                    shot = None
+                    try:
+                        shot = self.screenshot(
+                            str(self.shots_dir / f"fail-{time.strftime('%Y%m%d-%H%M%S')}-step{index}.png")
+                        )["screenshot"]
+                    except Exception:
+                        pass
+                    failure = {"step": index, "action": step["action"], "ok": False,
+                               "error": f"{type(exc).__name__}: {exc}", "screenshot": shot}
+                    results.append(failure)
+                    report.update(ok=False, failed_step=index, error=failure["error"])
+                    print(json.dumps(failure, default=str)[:500])
+                    break
+                result = {"step": index, "action": step["action"], "ok": True, **result}
+                results.append(result)
+                print(json.dumps(result, default=str)[:500])
+        finally:
+            if out:
+                out_path = Path(out)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+        return report

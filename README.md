@@ -62,6 +62,20 @@ A browser window opens. Sign in by hand in that window. The agent
 never asks for your password or code, and the session is saved in
 your profile for the next run.
 
+## Options and safety defaults
+
+| Flag | Effect |
+|---|---|
+| `--attach http://127.0.0.1:9222` | Share a running Chrome's logins over CDP. Uses its own tab, leaves yours alone. |
+| `--channel chrome\|chromium` | Real Chrome by default (far fewer bot flags). `chromium` forces the bundled build. |
+| `--allow-evaluate` | Enables the `evaluate` action (arbitrary JS). Off by default. |
+| `--allow-any-scheme` | Allows non-http(s) URLs. Off by default, so `file://` and `chrome://` are refused. |
+| `run --out report.json` | Writes the full, untruncated JSON report. |
+| `signin --cookie SID` / `--selector CSS` | Proves sign-in by a cookie name or a logged-in-only element. Without either, a low-confidence URL heuristic is used and labelled as such. |
+
+A failed step stops the run, saves a screenshot, keeps all earlier results and exits with code 3.
+Two runs on the same profile are blocked by a lock (exit code 4) instead of a Chromium crash.
+
 ## How it works
 
 ```
