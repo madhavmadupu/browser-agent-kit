@@ -335,6 +335,128 @@ class BrowserAgent:
             "Sign in by hand and run the task again."
         )
 
+
+    # -- downloads, session check, blockers ----------------------------
+
+    def download(self, url: str | None = None, selector: str | None = None,
+                 dest_dir: str | None = None) -> dict:
+        """Download a file by URL or by clicking a selector. Returns path and size."""
+        if not url and not selector:
+            raise ValueError("download needs a url or a selector")
+        page = self._require_page()
+        out = Path(dest_dir or Path.home() / ".browser-agent-kit" / "downloads").expanduser()
+        out.mkdir(parents=True, exist_ok=True)
+        if selector:
+            with page.expect_download(timeout=self.timeout_ms) as info:
+                page.locator(selector).first.click()
+            dl = info.value
+            name = dl.suggested_filename
+            target = out / name
+            dl.save_as(str(target))
+        else:
+            scheme = urlparse(url).scheme.lower()
+            if scheme not in ALLOWED_SCHEMES and not self.allow_any_scheme:
+                raise ValueError("download: only http(s) URLs are allowed")
+            resp = self._context.request.get(url, timeout=self.timeout_ms)
+            if not resp.ok:
+                raise RuntimeError(f"download failed: HTTP {resp.status} for {url}")
+            name = Path(urlparse(url).path).name or "download.bin"
+            target = out / name
+            target.write_bytes(resp.body())
+        n, base = 1, target
+        size = target.stat().st_size
+        if size == 0:
+            raise RuntimeError(f"download produced an empty file: {target}")
+        return {"path": str(target), "size": size, "name": name}
+
+    def check_signed_in(self, cookie: str | None = None, selector: str | None = None,
+                        url: str | None = None) -> dict:
+        """Non-blocking sign-in check by cookie name and/or logged-in-only selector."""
+        if url:
+            self.navigate(url)
+        page = self._require_page()
+        res = {"url": page.url, "checks": {}}
+        if cookie:
+            res["checks"][f"cookie:{cookie}"] = cookie in {c["name"] for c in self._context.cookies()}
+        if selector:
+            try:
+                page.locator(selector).first.wait_for(state="visible", timeout=min(self.timeout_ms, 8000))
+                res["checks"][f"selector:{selector}"] = True
+            except Exception:
+                res["checks"][f"selector:{selector}"] = False
+        if not res["checks"]:
+            raise ValueError("check_signed_in needs a cookie and/or selector")
+        res["signed_in"] = all(res["checks"].values())
+        return res
+
+    def detect_blocker(self) -> dict | None:
+        """Detect captcha / 2FA / login wall / bot block on the current page.
+
+        Detection only: it never solves or bypasses anything. Returns
+        {"kind", "what_to_do", "url"} or None.
+        """
+        page = self._require_page()
+        url = page.url
+        try:
+            text = page.inner_text("body")[:6000].lower()
+        except Exception:
+            text = ""
+        try:
+            title = page.title().lower()
+        except Exception:
+            title = ""
+        frames = " ".join(f.url for f in page.frames).lower()
+        has_pw = False
+        try:
+            has_pw = page.locator("input[type=password]:visible").count() > 0
+        except Exception:
+            pass
+        kind = None
+        if any(k in frames for k in ("recaptcha", "hcaptcha", "challenges.cloudflare.com", "arkoselabs")) \
+                or any(k in text for k in ("i'm not a robot", "i am not a robot", "solve the puzzle", "select all images")):
+            kind = "captcha"
+        elif any(k in text for k in ("verify you are human", "unusual traffic", "access denied", "are you a robot",
+                                      "request blocked", "checking your browser", "just a moment")) \
+                or "just a moment" in title:
+            kind = "bot_block"
+        elif any(k in text for k in ("two-factor", "2-step verification", "verification code", "enter the code",
+                                      "authentication code", "approve this sign-in", "check your phone")):
+            kind = "2fa"
+        elif has_pw or self._looks_like_signin(url):
+            kind = "login_wall"
+        if not kind:
+            return None
+        todo = {
+            "captcha": "solve the captcha",
+            "bot_block": "clear the bot check (click through / wait)",
+            "2fa": "complete the 2FA prompt (code or phone approval)",
+            "login_wall": "log in",
+        }[kind]
+        return {"kind": kind, "url": url, "what_to_do": todo}
+
+    def guard(self, notify: bool = True, wait_seconds: int = 600, shot: str | None = None) -> dict:
+        """If a blocker is present: stop, screenshot, notify Madhav, wait until it clears."""
+        b = self.detect_blocker()
+        if not b:
+            return {"blocked": False}
+        import subprocess
+        b["screenshot"] = self.screenshot(shot)["screenshot"]
+        host = urlparse(b["url"]).netloc
+        msg = f"Jarvis needs you over AnyDesk: {b['what_to_do']} on {host} in Jarvis Chrome, then I'll continue."
+        if notify:
+            notify_bin = Path.home() / ".jarvis" / "bin" / "notify"
+            if notify_bin.exists():
+                subprocess.run([str(notify_bin), msg, "Browser blocked"], timeout=30, check=False)
+        b["message"] = msg
+        deadline = time.time() + wait_seconds
+        while time.time() < deadline:
+            time.sleep(5)
+            if not self.detect_blocker():
+                b["resumed"] = True
+                return {"blocked": True, **b}
+        b["resumed"] = False
+        return {"blocked": True, **b}
+
     # -- task runner ---------------------------------------------------
 
     def run_step(self, step: dict) -> dict:
@@ -368,6 +490,14 @@ class BrowserAgent:
             return self.get_links(int(step.get("max_links", 100)))
         if action == "evaluate":
             return self.evaluate(step["script"])
+        if action == "download":
+            return self.download(step.get("url"), step.get("selector"), step.get("dest_dir"))
+        if action == "check_signed_in":
+            return self.check_signed_in(step.get("cookie"), step.get("selector"), step.get("url"))
+        if action == "detect_blocker":
+            return {"blocker": self.detect_blocker()}
+        if action == "guard":
+            return self.guard(wait_seconds=int(step.get("wait_seconds", 600)))
         raise ValueError(f"Unsupported action: {action!r}")
 
     def run_task(self, task: dict, out: str | Path | None = None) -> dict:

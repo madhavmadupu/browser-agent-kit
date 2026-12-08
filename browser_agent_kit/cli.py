@@ -48,6 +48,21 @@ def _build_parser() -> argparse.ArgumentParser:
     signin.add_argument("--timeout-seconds", type=int, default=120)
     signin.add_argument("--cookie", default=None, help="Cookie name that proves sign-in (e.g. SID)")
     signin.add_argument("--selector", default=None, help="Logged-in-only element that proves sign-in")
+    dl = sub.add_parser("download", help="Download a file by URL or by clicking a selector")
+    dl.add_argument("--url", default=None)
+    dl.add_argument("--page", default=None, help="Page to open first (for --selector)")
+    dl.add_argument("--selector", default=None)
+    dl.add_argument("--dest", default=None)
+
+    ss = sub.add_parser("session", help="Check sign-in by cookie name / selector (non-blocking)")
+    ss.add_argument("url")
+    ss.add_argument("--cookie", default=None)
+    ss.add_argument("--selector", default=None)
+
+    det = sub.add_parser("detect", help="Open URL, report captcha/2FA/login wall/bot block")
+    det.add_argument("url")
+    det.add_argument("--guard", action="store_true", help="Notify Madhav and wait until cleared")
+    det.add_argument("--wait", type=int, default=600, help="Seconds --guard waits for you")
     return parser
 
 
@@ -76,6 +91,18 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"Task failed at step {report['failed_step']}: {report['error']}",
                           file=sys.stderr)
                     return 3
+            elif args.command == "download":
+                if args.page:
+                    agent.navigate(args.page)
+                print(json.dumps(agent.download(args.url, args.selector, args.dest), indent=2))
+            elif args.command == "session":
+                res = agent.check_signed_in(args.cookie, args.selector, args.url)
+                print(json.dumps(res, indent=2))
+                return 0 if res["signed_in"] else 5
+            elif args.command == "detect":
+                agent.navigate(args.url)
+                res = agent.guard(wait_seconds=args.wait) if args.guard else {"blocker": agent.detect_blocker()}
+                print(json.dumps(res, indent=2))
             elif args.command == "signin":
                 agent.navigate(args.url)
                 result = agent.wait_for_signin(args.timeout_seconds, cookie=args.cookie, selector=args.selector)

@@ -161,3 +161,12 @@ tests/               smoke tests, no live login needed
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## Downloads, session checks, blockers
+```
+bak download --url URL [--dest DIR]                  # saves to ~/.browser-agent-kit/downloads, prints path+size
+bak download --page URL --selector 'a.dl'            # click-to-download
+bak --attach http://127.0.0.1:9222 session https://github.com/ --cookie logged_in --selector 'img.avatar-user'   # exit 5 if not signed in
+bak detect URL [--guard --wait 600]                  # captcha / 2fa / login_wall / bot_block; --guard screenshots, notifies, waits
+```
+Task actions: `download`, `check_signed_in`, `detect_blocker`, `guard`. Detection only: no captcha solving, no 2FA bypass.

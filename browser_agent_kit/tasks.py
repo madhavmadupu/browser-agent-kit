@@ -38,6 +38,10 @@ SUPPORTED_ACTIONS = {
     "get_text",
     "get_links",
     "evaluate",
+    "download",
+    "check_signed_in",
+    "detect_blocker",
+    "guard",
 }
 
 # Required fields per action. Empty means no required field beyond action.
@@ -54,6 +58,10 @@ REQUIRED_FIELDS = {
     "get_text": {"selector"},
     "get_links": set(),
     "evaluate": {"script"},
+    "download": set(),
+    "check_signed_in": set(),
+    "detect_blocker": set(),
+    "guard": set(),
 }
 
 
