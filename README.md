@@ -170,3 +170,17 @@ bak --attach http://127.0.0.1:9222 session https://github.com/ --cookie logged_i
 bak detect URL [--guard --wait 600]                  # captcha / 2fa / login_wall / bot_block; --guard screenshots, notifies, waits
 ```
 Task actions: `download`, `check_signed_in`, `detect_blocker`, `guard`. Detection only: no captcha solving, no 2FA bypass.
+
+## Human handoff: QR login and OTP (2026-12-08)
+```
+# QR login: screenshots only the QR element, posts it to Discord #alerts, polls until signed in,
+# re-sends if it rotates or after --refresh seconds (clicks a Refresh button if shown)
+bak --attach http://127.0.0.1:9222 qr https://discord.com/login --url-gone /login
+bak ... qr URL --cookie NAME | --selector 'logged-in element' [--qr-selector CSS] [--wait 300]
+
+# OTP / 2FA: types the code the user gave you into the field, submits, verifies the session.
+# Without --url it uses the already-open tab that shows the field (mid-login state is kept).
+bak --attach http://127.0.0.1:9222 otp '#code' 123456 --submit '#go' --check-selector '.avatar'
+```
+Codes are never stored or logged (output shows only the length). Exit 5 = not verified.
+Captchas are NOT solved: they keep the screenshot-and-alert handoff (`detect --guard`).

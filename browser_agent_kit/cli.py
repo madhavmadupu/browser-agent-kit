@@ -63,6 +63,26 @@ def _build_parser() -> argparse.ArgumentParser:
     det.add_argument("url")
     det.add_argument("--guard", action="store_true", help="Notify Madhav and wait until cleared")
     det.add_argument("--wait", type=int, default=600, help="Seconds --guard waits for you")
+
+    qr = sub.add_parser("qr", help="QR login: send the QR image to Discord #alerts, wait for scan")
+    qr.add_argument("url")
+    qr.add_argument("--cookie", default=None)
+    qr.add_argument("--selector", default=None, help="Logged-in-only element")
+    qr.add_argument("--url-gone", default=None, help="Signed in once the URL no longer contains this (e.g. /login)")
+    qr.add_argument("--qr-selector", default=None)
+    qr.add_argument("--text", default="Scan this with your phone")
+    qr.add_argument("--wait", type=int, default=300)
+    qr.add_argument("--refresh", type=int, default=90)
+    qr.add_argument("--no-notify", action="store_true")
+
+    otp = sub.add_parser("otp", help="Type a 2FA code into a field, submit, verify login")
+    otp.add_argument("selector", help="CSS selector of the code field")
+    otp.add_argument("code", help="The code Madhav gave you (never stored)")
+    otp.add_argument("--url", default=None, help="Page to open first (default: use the already-open tab that shows the field)")
+    otp.add_argument("--submit", default=None, help="Submit button selector (default: press Enter)")
+    otp.add_argument("--cookie", default=None)
+    otp.add_argument("--check-selector", default=None)
+    otp.add_argument("--url-gone", default=None)
     return parser
 
 
@@ -103,6 +123,21 @@ def main(argv: list[str] | None = None) -> int:
                 agent.navigate(args.url)
                 res = agent.guard(wait_seconds=args.wait) if args.guard else {"blocker": agent.detect_blocker()}
                 print(json.dumps(res, indent=2))
+            elif args.command == "qr":
+                from .handoff import qr_login
+                res = qr_login(agent, args.url, cookie=args.cookie, selector=args.selector,
+                               url_gone=args.url_gone, qr_selector=args.qr_selector, text=args.text,
+                               wait_seconds=args.wait, refresh_seconds=args.refresh,
+                               notify=not args.no_notify)
+                print(json.dumps(res, indent=2))
+                return 0 if res["signed_in"] else 2
+            elif args.command == "otp":
+                from .handoff import enter_otp
+                res = enter_otp(agent, args.selector, args.code, url=args.url, submit=args.submit,
+                                cookie=args.cookie, check_selector=args.check_selector,
+                                url_gone=args.url_gone)
+                print(json.dumps(res, indent=2))
+                return 0 if res.get("verified") else 5
             elif args.command == "signin":
                 agent.navigate(args.url)
                 result = agent.wait_for_signin(args.timeout_seconds, cookie=args.cookie, selector=args.selector)
